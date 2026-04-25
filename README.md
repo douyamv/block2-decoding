@@ -1,5 +1,14 @@
 # Block-2 Joint Top-K Decoding
 
+[![Stars](https://img.shields.io/github/stars/douyamv/block2-decoding?style=flat&logo=github)](https://github.com/douyamv/block2-decoding/stargazers)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Paper](https://img.shields.io/badge/paper-PDF-b31b1b.svg)](paper/block2_paper.pdf)
+[![GSM8K](https://img.shields.io/badge/GSM8K-%2B7.5pp%20vs%20greedy-brightgreen)](results/gsm8k_results.md)
+[![Speed](https://img.shields.io/badge/GPU%20speed-0.97%C3%97%20greedy-blue)](paper/block2_paper.pdf)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-ee4c2c?logo=pytorch&logoColor=white)](https://pytorch.org)
+[![🤗 Transformers](https://img.shields.io/badge/%F0%9F%A4%97-Transformers%204.40%2B-yellow)](https://github.com/huggingface/transformers)
+
 A training-free decoder that emits two tokens per step by jointly maximizing
 `P(w1) * max_{w2} P(w2 | w1)` over the top-K candidates for `w1`.
 
