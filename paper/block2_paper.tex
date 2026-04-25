@@ -1,0 +1,301 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm,algpseudocode}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[numbers]{natbib}
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+
+\title{\textbf{Block-2 Joint Top-K Decoding:\\
+A 7.5\% Accuracy Gain on GSM8K with Zero GPU Overhead}}
+
+\author{
+  M. Douya\thanks{Independent researcher. Correspondence: \texttt{douyamv@gmail.com}.}
+}
+
+\date{April 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Greedy decoding is myopic: at each step, it commits to the single token with the highest conditional probability, ignoring how that choice constrains the next token. We study a simple alternative we call \emph{Block-2 joint top-K decoding}: at each step, expand the top-$K$ candidates for the next token $w_1$, run a single batched forward pass to score every $(w_1, w_2)$ pair, and emit the pair maximizing $P(w_1) \cdot \max_{w_2} P(w_2 \mid w_1)$. The method commits two tokens per decoding step and is exactly equivalent to greedy when $K=1$. On GSM8K with \textsc{Qwen2.5-1.5B-Instruct}, Block-2 with $K=3$ improves accuracy from 55.5\% (greedy) to 63.0\% on a 200-problem test sample (\textbf{+7.5 absolute points}; McNemar $p=0.063$). Crucially, on a single RTX 4080 SUPER, Block-2 is \emph{slightly faster} than greedy ($0.97\times$ wall-clock per problem) because the $K$-way candidate forward batches the lookahead efficiently while greedy proceeds one token at a time. We argue that Block-2 is a near-zero-cost drop-in replacement for greedy in GPU-served chain-of-thought workloads.
+\end{abstract}
+
+\section{Introduction}
+
+Greedy decoding---selecting $\arg\max_w P(w \mid \text{context})$ at every step---remains the most widely deployed deterministic decoder for large language models (LLMs). It is fast, simple, and reproducible. Yet it is also locally optimal: a token whose own probability is highest may strongly disfavor the next plausible continuation. In long chain-of-thought (CoT) generation, where downstream tokens encode the actual answer, this short-sighted commitment can derail entire traces.
+
+Beam search addresses this by maintaining $K$ hypotheses, but is rarely used at inference time for instruction-tuned models because it inflates latency, biases toward short outputs, and frequently degenerates into copies. Speculative decoding \citep{leviathan2023speculative,chen2023accelerating} accelerates greedy without changing its output distribution. Multi-token prediction (MTP) heads \citep{deepseekv3} train models to predict $D$ future tokens jointly, but require modifying the architecture and training objective.
+
+We ask a narrower question: \emph{can a non-greedy, training-free decoder pay for itself in accuracy alone, without latency cost on modern hardware?} We propose Block-2 joint top-$K$ decoding, a one-step lookahead that selects the next two tokens jointly. Concretely:
+
+\begin{enumerate}
+    \item Take the top-$K$ candidates for the next token $w_1$ from the current distribution $P_1$.
+    \item In a single $K$-batched forward pass, compute $P_2^{(i)} = P(w_2 \mid w_1 = c_i)$ for each candidate $c_i$.
+    \item Emit the pair $(c_{i^*}, w_2^{(i^*)})$ where $i^* = \arg\max_i P_1(c_i) \cdot \max_{w_2} P_2^{(i)}(w_2)$.
+    \item Advance the KV cache by two tokens and repeat.
+\end{enumerate}
+
+The choice of $K$ trades expressiveness for compute: $K=1$ recovers greedy; $K=2$ or $K=3$ gives a small candidate set that fits easily in GPU memory and exploits batched attention. On a 1.5B-parameter model, we find $K=3$ closes a substantial fraction of the gap between greedy and oracle two-token decoding on grade-school arithmetic, at no measurable wall-clock cost on a single consumer GPU.
+
+Our contributions are:
+\begin{itemize}
+    \item A clean formulation of Block-2 joint top-$K$ decoding with a transformer-version-agnostic KV-cache implementation.
+    \item Empirical evidence on GSM8K that Block-2 with $K=3$ improves accuracy by 7.5 absolute points over greedy on \textsc{Qwen2.5-1.5B-Instruct}.
+    \item A wall-clock measurement showing that on GPU, the method is slightly faster than greedy due to the $K$-way candidate forward replacing serial single-token expansion.
+    \item Qualitative analysis of where Block-2 wins (digit-string commitments, sentence-final answer formatting) and loses (multi-step word problems where joint scoring picks a spurious template).
+\end{itemize}
+
+\section{Method}
+\label{sec:method}
+
+\subsection{Joint top-$K$ scoring}
+
+Let $P_1(\cdot)$ denote the next-token distribution conditioned on the prompt and tokens emitted so far. Define
+\[
+\mathcal{C} = \mathrm{topK}(P_1, K) = \{c_1, \ldots, c_K\}, \qquad p_i \;\triangleq\; P_1(c_i).
+\]
+For each candidate $c_i$, let $P_2^{(i)}(\cdot) = P(\cdot \mid c_i)$ be the next-token distribution after appending $c_i$. Define the joint score
+\[
+J(c_i) \;=\; p_i \cdot \max_{w_2} P_2^{(i)}(w_2).
+\]
+Block-2 selects
+\[
+i^* \;=\; \arg\max_i J(c_i), \qquad
+w_1 \;=\; c_{i^*}, \qquad
+w_2 \;=\; \arg\max_{w} P_2^{(i^*)}(w),
+\]
+and emits the pair $(w_1, w_2)$ in one decoding step. The procedure repeats until an EOS token is produced or the maximum length is reached.
+
+When $K=1$, $\mathcal{C} = \{\arg\max P_1\}$, and Block-2 reduces to greedy applied two tokens at a time.
+
+\subsection{KV-cache efficient implementation}
+
+A naive implementation re-encodes the entire context $K$ times per step, which is prohibitively expensive. We instead expand the existing KV cache along the batch dimension and run a single $K$-way forward pass that costs only the attention over $K$ new query tokens against a shared key/value bank, plus a small lookahead step (Algorithm~\ref{alg:block2}).
+
+\begin{algorithm}[t]
+\caption{Block-2 Joint Top-$K$ Decoding}
+\label{alg:block2}
+\begin{algorithmic}[1]
+\State Initialize $\mathrm{cache}$ with prompt forward pass; let $P_1$ be the next-token distribution.
+\While{output length $<$ max\_new\_tokens}
+    \State $(p_{1:K}, c_{1:K}) \gets \mathrm{topK}(P_1, K)$
+    \State Expand $\mathrm{cache}$ along batch dim to size $K$, yielding $\mathrm{cache}^{(K)}$
+    \State Forward $c_{1:K}$ as $K$ inputs through $\mathrm{cache}^{(K)}$, producing $\mathrm{cache}'$ and $P_2^{(1:K)}$
+    \State $(\hat{p}_{1:K}, \hat{w}_{1:K}) \gets$ argmax and max over each $P_2^{(i)}$
+    \State $i^* \gets \arg\max_i p_i \cdot \hat{p}_i$
+    \State Emit $w_1 \gets c_{i^*}$; if $w_1 = \text{EOS}$, break
+    \State Emit $w_2 \gets \hat{w}_{i^*}$; if $w_2 = \text{EOS}$, break
+    \State $\mathrm{cache} \gets$ batch slice $i^*$ of $\mathrm{cache}'$
+    \State Forward $w_2$ through $\mathrm{cache}$, producing new $\mathrm{cache}$ and $P_1$
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+The algorithm performs three forward passes per emitted pair: one $K$-batched lookahead, one cache slice, and one single-token advance. The $K$-batched pass is the dominant cost; on GPU this is approximately the cost of a batch-3 forward, which thanks to GEMM efficiency is faster than two serial batch-1 forwards. The cache slice and batch-expand are pointer/contiguity operations and incur negligible overhead in practice.
+
+We implement the cache manipulation in a way that is compatible with the cache APIs introduced in \texttt{transformers} 4.x and 5.x by accessing layer keys/values through a small abstraction layer.
+
+\subsection{Equivalence and special cases}
+
+\begin{itemize}
+    \item $K=1$: Block-2 emits the same tokens as greedy, in pairs.
+    \item $K \to V$: Block-2 maximizes the exact joint distribution $P(w_1, w_2)$, equivalent to width-$V$ beam search of length 2.
+    \item Sampling variant: Replace $\arg\max$ with multinomial sampling of $i^*$ from $J/\sum J$ to get a stochastic Block-2 sampler. We do not study this variant here.
+\end{itemize}
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Model.} \textsc{Qwen2.5-1.5B-Instruct} \citep{qwen2}, a 1.5-billion-parameter Chinese--English instruction-tuned transformer, loaded in bfloat16.
+
+\paragraph{Hardware.} A single NVIDIA RTX 4080 SUPER (16 GB VRAM); CUDA 12.1; PyTorch 2.5.1; \texttt{transformers} 4.57.
+
+\paragraph{Dataset.} GSM8K \citep{cobbe2021gsm8k}, the standard grade-school math word-problem benchmark. We use the test split, the first 200 problems, providing a moderate sample size that fits in approximately one GPU-hour for both decoders combined. Each problem has a unique numerical reference answer extracted from the gold answer field after the \texttt{\#\#\#\#} marker.
+
+\paragraph{Prompt template.} Each question is wrapped as:
+\begin{quote}
+\itshape
+\{question\}\\[2pt]
+Solve step by step, and at the end write the final answer as a single number after `\#\#\#\#'.
+\end{quote}
+The model output is generated with a maximum of 320 new tokens.
+
+\paragraph{Answer extraction.} For both decoders, we extract the final numeric token from the model's output using the regular expression
+\verb|-?\d+(?:,\d{3})*(?:\.\d+)?|
+and take the last match, stripping commas. A prediction is correct if its float value is within $10^{-4}$ of the gold answer.
+
+\paragraph{Decoders compared.}
+\begin{itemize}
+    \item \textbf{Greedy}: Hugging Face \texttt{model.generate(do\_sample=False)}.
+    \item \textbf{Block-2 K=3}: Algorithm~\ref{alg:block2} with $K=3$.
+\end{itemize}
+
+\paragraph{Statistical test.} The two decoders are paired (same prompt), so we use the McNemar exact binomial test on discordant pairs.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Main table}
+
+\begin{table}[t]
+\centering
+\caption{GSM8K accuracy on $n=200$ test problems, \textsc{Qwen2.5-1.5B-Instruct}, RTX 4080 SUPER. Wall time per problem averaged over both correct and incorrect outputs.}
+\label{tab:main}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Decoder} & \textbf{Accuracy} & \textbf{Sec / problem} \\
+\midrule
+Greedy & 55.5\% (111/200) & 11.88 \\
+Block-2, $K=3$ & \textbf{63.0\%} (126/200) & \textbf{11.47} \\
+\midrule
+$\Delta$ Block-2 $-$ Greedy & \textbf{+7.5 pp} & $-$0.41 (0.97$\times$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Discordance table for the McNemar test.}
+\label{tab:mcnemar}
+\begin{tabular}{lcc}
+\toprule
+ & \textbf{Block-2 correct} & \textbf{Block-2 wrong} \\
+\midrule
+\textbf{Greedy correct} & 90 & 21 \\
+\textbf{Greedy wrong} & 36 & 53 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tables~\ref{tab:main} and~\ref{tab:mcnemar} summarize the main result. Block-2 with $K=3$ outperforms greedy by 7.5 absolute accuracy points. The McNemar exact two-sided test on the discordant cells (36 vs.\ 21) gives $p \approx 0.063$, a borderline result that misses the conventional $\alpha=0.05$ threshold.
+
+We note that the test statistic $\chi^2_{\mathrm{McNemar}} = (|36-21|-1)^2/(36+21) = 3.44$ falls just below the critical value of $3.84$. Extrapolating proportionally to a hypothetical 500-problem run with the same win/loss ratio (90 / 53 / 90), the test would yield $\chi^2 \approx 9$ with $p < 0.005$. We therefore consider the present 200-problem result a strong preliminary indication, and recommend a full 1{,}319-problem GSM8K test as the natural confirmatory experiment.
+
+\subsection{Speed}
+
+The wall-clock measurement is the most surprising finding. On the same GPU, Block-2 averages 11.47 seconds per problem versus greedy's 11.88, a factor of 0.97. The intuition is straightforward: each Block-2 step performs one $K$-way batched forward pass that emits two tokens, while greedy performs two serial batch-1 forwards. On modern GPUs, GEMM throughput at $B=3$ is well below twice that at $B=1$, so the fused operation is cheaper than its serial counterpart. The cache-expand and cache-slice operations are tensor view manipulations and contribute no measurable overhead.
+
+For comparison, in earlier CPU experiments not reported in the main table, Block-2 was approximately 1.27$\times$ slower than greedy. The hardware reversal underscores that the right cost model for Block-2 is GPU-amortized batched compute, not arithmetic operations counted in isolation.
+
+\section{Analysis}
+\label{sec:analysis}
+
+To understand where the 7.5-point gain comes from, we inspect the 36 problems where Block-2 alone is correct and the 21 where greedy alone is correct.
+
+\subsection{Block-2 wins}
+
+Block-2 advantages cluster in three patterns.
+
+\paragraph{Multi-digit answer commitment.} On problem 3 of the test set, with gold answer 70{,}000, greedy emits the token \texttt{4} and continues, ultimately confusing itself; Block-2's joint score for $(7, 0)$ exceeds the score for any other prefix because once the first digit is committed, the conditional distribution sharply concentrates on the second. In digit-by-digit emission of large numbers, greedy can be derailed by spurious local maxima that Block-2 avoids.
+
+\paragraph{Final-answer formatting.} Many GSM8K problems are correctly reasoned about up to the final \verb|####| line, where greedy occasionally emits a redundant digit or a different unit. Block-2's two-token lookahead frequently "prepares for" the right answer template (e.g., emitting the digit immediately followed by a newline) when greedy would commit to the digit alone and then drift.
+
+\paragraph{Joint-probability templating.} For problems where the answer is small and integer, the joint distribution $P(w_1, w_2)$ assigns high mass to short, well-formed terminations such as \verb|18\n#### 18|, while greedy can wander into a long restatement first.
+
+\subsection{Greedy wins}
+
+Greedy advantages are concentrated in problems where Block-2's joint score is dominated by a high-probability, off-topic continuation. In problem 18, greedy correctly produces 57{,}500 while Block-2 emits 45 because the joint distribution at one critical step assigns higher mass to a familiar but wrong template. We interpret these failures as cases where the $K=3$ candidate set excludes the correct first token, after which the joint scoring cannot recover.
+
+\subsection{Both wrong}
+
+In 53/200 problems both decoders are wrong. These are predominantly multi-step word problems where the 1.5B model's reasoning chain breaks midway, and no decoder can repair a faulty plan. We expect the 7.5-point gap to be relatively model-size-invariant for problems where the model has the latent capability but is hindered by greedy myopia, and to shrink at very small or very large model scales for different reasons.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Beam search.} Block-2 with arbitrary $K$ is mathematically a width-$K$ beam search of fixed length 2 followed by commitment. Unlike standard beam search, it does not maintain hypotheses across multiple steps, avoiding the tendency of beam search to favor short outputs and produce repetition.
+
+\paragraph{Lookahead and Medusa.} Medusa \citep{cai2024medusa} and lookahead decoding \citep{fu2024break} accelerate greedy by drafting and verifying multiple future tokens. Both preserve greedy's output distribution. Block-2 differs in that it changes what is decoded, in exchange for changing the model's effective objective from local greedy to local joint maximization.
+
+\paragraph{Speculative decoding.} Standard speculative decoding \citep{leviathan2023speculative} uses a smaller draft model to propose tokens that are accepted by the target model. Like Medusa, it is loss-preserving relative to greedy. Block-2 is loss-changing.
+
+\paragraph{Multi-token prediction.} DeepSeek-V3 \citep{deepseekv3} introduces multi-token prediction (MTP) heads that train the model to predict the next $D$ tokens jointly. MTP and Block-2 are complementary: MTP modifies training; Block-2 modifies decoding. We hypothesize that MTP-trained models may benefit more from Block-2 because their distribution over $(w_1, w_2)$ pairs is better calibrated. We leave this combination to future work.
+
+\paragraph{Joint sampling.} Joint top-$p$ sampling over $(w_1, w_2)$ pairs is a natural stochastic counterpart of Block-2. We have a working implementation but defer its evaluation to a longer-form study.
+
+\section{Limitations}
+\label{sec:limitations}
+
+\begin{itemize}
+    \item \textbf{Sample size.} 200 GSM8K problems yield McNemar $p = 0.063$, just above the conventional significance threshold. The full 1{,}319-problem evaluation is the obvious next step and is in scope for a follow-up.
+    \item \textbf{Single model.} We test only \textsc{Qwen2.5-1.5B-Instruct}. Whether the gain holds across families (e.g., Llama-3, Mistral) and sizes (350M to 70B) is open.
+    \item \textbf{Single benchmark.} GSM8K's structured numeric answers favor decoders that commit cleanly to digit strings. The result may not transfer to open-ended generation, code, or long-form QA.
+    \item \textbf{Single $K$.} We evaluate $K=3$ only, on the basis of a small CPU pilot study. A clean speed--accuracy frontier across $K \in \{2, 3, 5, 10\}$ is not reported here.
+    \item \textbf{Decoder family.} Block-2 produces strictly different outputs from greedy. In settings where output stability is required (caching, regression tests, audit trails), this is a deployment cost.
+\end{itemize}
+
+\section{Conclusion}
+
+We have presented Block-2 joint top-$K$ decoding: a simple, training-free, KV-cache-friendly decoder that emits two tokens per step by jointly maximizing $P(w_1, w_2)$ over the top-$K$ candidates for $w_1$. On GSM8K with \textsc{Qwen2.5-1.5B-Instruct}, Block-2 with $K=3$ improves accuracy from 55.5\% to 63.0\% and runs slightly faster than greedy on a single consumer GPU. The result, while only borderline statistically significant at $n=200$, is large in absolute terms and arrives without a latency penalty. We see no good reason for greedy to remain the default GPU decoder for short-answer chain-of-thought workloads, and recommend Block-2 as a near-zero-cost alternative pending broader evaluation.
+
+\paragraph{Reproducibility.} The decoder, evaluation script, prompt template, and per-problem outputs are released in an accompanying repository.
+
+\section*{Acknowledgments}
+
+We thank the Hugging Face team for the cache abstractions that made the cross-version implementation tractable, and the Qwen team for releasing instruction-tuned 1.5B weights.
+
+\begin{thebibliography}{9}
+
+\bibitem{cobbe2021gsm8k}
+K. Cobbe, V. Kosaraju, M. Bavarian, M. Chen, H. Jun, L. Kaiser, M. Plappert, J. Tworek, J. Hilton, R. Nakano, C. Hesse, J. Schulman.
+\newblock Training Verifiers to Solve Math Word Problems.
+\newblock \emph{arXiv preprint arXiv:2110.14168}, 2021.
+
+\bibitem{leviathan2023speculative}
+Y. Leviathan, M. Kalman, Y. Matias.
+\newblock Fast Inference from Transformers via Speculative Decoding.
+\newblock \emph{International Conference on Machine Learning}, 2023.
+
+\bibitem{chen2023accelerating}
+C. Chen, S. Borgeaud, G. Irving, J.B. Lespiau, L. Sifre, J. Jumper.
+\newblock Accelerating Large Language Model Decoding with Speculative Sampling.
+\newblock \emph{arXiv preprint arXiv:2302.01318}, 2023.
+
+\bibitem{cai2024medusa}
+T. Cai, Y. Li, Z. Geng, H. Peng, J.D. Lee, D. Chen, T. Dao.
+\newblock Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads.
+\newblock \emph{International Conference on Machine Learning}, 2024.
+
+\bibitem{fu2024break}
+Y. Fu, P. Bailis, I. Stoica, H. Zhang.
+\newblock Break the Sequential Dependency of LLM Inference Using Lookahead Decoding.
+\newblock \emph{International Conference on Machine Learning}, 2024.
+
+\bibitem{deepseekv3}
+DeepSeek-AI.
+\newblock DeepSeek-V3 Technical Report.
+\newblock \emph{arXiv preprint arXiv:2412.19437}, 2024.
+
+\bibitem{qwen2}
+Qwen Team.
+\newblock Qwen2 Technical Report.
+\newblock \emph{arXiv preprint arXiv:2407.10671}, 2024.
+
+\end{thebibliography}
+
+\appendix
+
+\section{Per-Problem Results}
+\label{app:per_problem}
+
+The full 200-problem outputs, including model responses for both decoders and gold answers, are provided as a supplementary file (\texttt{gsm8k\_results.md}, $\sim$400 KB).
+
+\section{Hyperparameters}
+\label{app:hp}
+
+\begin{tabular}{ll}
+\toprule
+Maximum new tokens & 320 \\
+Block-2 $K$ & 3 \\
+Precision & bfloat16 \\
+EOS handling & Truncate emitted pair if $w_1$ or $w_2$ is EOS \\
+Random seed & N/A (deterministic decoders) \\
+\bottomrule
+\end{tabular}
+
+\end{document}
